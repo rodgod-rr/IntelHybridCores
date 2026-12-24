@@ -983,13 +983,13 @@ static void perfInstall(KernelPatcher &patcher) {
 	addTopo(mcl, "core_count", kTopoCores);
 	addTopo(mcl, "cores_per_package", kTopoCores);
 	addTopo(mcl, "logical_per_package", kTopoLogical);
-	// static sysctl oids are in __DATA_CONST (read-only after boot): a plain store panics
-	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS) { hcLog("perflevel: kernel write denied"); return; }
-	for (int i = 0; i < nt; i++) todo[i]->oid_handler = perfHandler;
-	for (int i = 0; i < ntp; i++) gTopoOid[i]->oid_handler = topoHandler;
+	// The kernel statically registers only hw.perflevel0/1. hw.perflevel2 (LP-E) is a clone of the perflevel1 node and its
+	// children with arg1 = 2. Everything is prepared here, before the write window: sysctl_register_oid takes a lock that
+	// can sleep, and the window runs with interrupts off and a spinlock held. The children go into our own list. The hw
+	// list ends in a read-only oid, so the node is linked inside the window with one store, with the number
+	// sysctl_register_oid would give it (highest + 1, from 100).
+	sysctl_oid *perf2Last = nullptr;
 	if (lpeTier) {
-		// The kernel statically registers only hw.perflevel0/1. Add hw.perflevel2 for the LP-E tier by cloning
-		// the perflevel1 node and its children with arg1 = 2 (the hw list is not extensible, hence kernel writing).
 		int n2 = 0;
 		for (sysctl_oid *o = SLIST_FIRST(static_cast<sysctl_oid_list *>(pl[1]->oid_arg1)); o && n2 < 16; o = SLIST_NEXT(o, oid_link)) {
 			gPerf2Oids[n2] = *o;
@@ -998,25 +998,33 @@ static void perfInstall(KernelPatcher &patcher) {
 			gPerf2Oids[n2].oid_number = OID_AUTO;
 			gPerf2Oids[n2].oid_kind &= ~kCtlFlagPermanent;
 			gPerf2Oids[n2].oid_arg1 = (void *)2;
+			gPerf2Oids[n2].oid_handler = perfHandler;
 			gPerf2Oids[n2].oid_refcnt = 0;
+			sysctl_register_oid(&gPerf2Oids[n2]);
 			n2++;
 		}
-		gPerf2Kids.slh_first = nullptr;
 		gPerf2Node = *pl[1];
 		gPerf2Node.oid_parent = hwl;
 		gPerf2Node.oid_link.sle_next = nullptr;
-		gPerf2Node.oid_number = OID_AUTO;
 		gPerf2Node.oid_kind &= ~kCtlFlagPermanent;
 		gPerf2Node.oid_arg1 = &gPerf2Kids;
 		gPerf2Node.oid_arg2 = 0;
 		gPerf2Node.oid_name = "perflevel2";
 		gPerf2Node.oid_refcnt = 0;
-		if (n2 > 0) {
-			for (int i = 0; i < n2; i++) sysctl_register_oid(&gPerf2Oids[i]);
-			sysctl_register_oid(&gPerf2Node);
-			gPerf2On = true;
-		}
+		int num = 100;
+		if (n2 > 0)
+			for (sysctl_oid *o = SLIST_FIRST(hwl); o; o = SLIST_NEXT(o, oid_link)) {
+				if (o->oid_number >= num) num = o->oid_number + 1;
+				perf2Last = o;
+			}
+		gPerf2Node.oid_number = num;
+		gPerf2On = perf2Last != nullptr;
 	}
+	// static sysctl oids are in __DATA_CONST (read-only after boot): a plain store panics
+	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS) { gPerf2On = false; hcLog("perflevel: kernel write denied"); return; }
+	for (int i = 0; i < nt; i++) todo[i]->oid_handler = perfHandler;
+	for (int i = 0; i < ntp; i++) gTopoOid[i]->oid_handler = topoHandler;
+	if (perf2Last) __atomic_store_n(&perf2Last->oid_link.sle_next, &gPerf2Node, __ATOMIC_RELEASE);   // hw.perflevel2 goes live
 	MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
 	sysctl_register_oid(&sysctl__debug_hc_perf);
 	hcLog("topology: %d totals -> %u cores / %u threads", ntp, gTyPhys[0] + gTyPhys[1] + gTyPhys[2], gTyLog[0] + gTyLog[1] + gTyLog[2]);
