@@ -10,7 +10,7 @@
 //       perfcontrol_cpu_preferred_bitmask  idle CPUs in this mask are tried first
 //       perfcontrol_cpu_migration_bitmask  CPUs to avoid (including the thread's last-CPU hint)
 //     The hook fills both from the thread's effective QoS, calls the original and clears them (pset lock is held).
-//     Three core tiers are kept apart when LP-E cores are online: P (CPUID.1A 0x40), E (0x20 with an L3 cache) and
+//     With -hclpe, three core tiers are kept apart when LP-E cores are online: P (CPUID.1A 0x40), E (0x20 with an L3 cache) and
 //     LP-E (0x20 with no L3 cache, the low-power island). All LP-E logic is branched on gLpeMask != 0; without LP-E the
 //     upstream two-tier masks and perflevel layout are used unchanged. With LP-E: MAINTENANCE always prefers
 //     LP-E, then E, then P; normal background/utility prefers E, then P, then LP-E; foreground prefers P, then E, then
@@ -50,8 +50,9 @@
 //  SMT-aware mode. Writing any value to debug.hc_stat (e.g. sysctl debug.hc_stat=0) zeroes its counters, to measure one
 //  workload; N > 0 (e.g. sysctl debug.hc_stat=120) also samples how many P/E/LP-E cores are busy, every 10 ms for N
 //  seconds ("occ").
-//  hcpower=bat,ac (e.g. hcpower=4,2; hcpower=0/off disables): auto-switch mode by power source (battery→4, AC→2).
-//  With LP-E online this is on by default (unless an explicit hcmode boot-arg fixes the mode); P/E-only CPUs default off.
+//  hcpower=bat,ac (e.g. hcpower=4,2): auto-switch mode by power source (battery→4, AC→2). Off by default.
+//  -hclpe (off by default): keep LP-E cores (Atom with no L3) as a third tier. Without it, on chips with no regular
+//  E-cores, or if the offsets it needs are not verified, LP-E cores count as E-cores.
 //  sysctl: debug.hc_mode, debug.hc_stat, debug.hc_perf (0 off, 1 all, 2 not machdep.cpu totals, 3 not hw.physicalcpu; boot-arg hcperf=N), debug.hc_smt (1/0),
 //  debug.hc_power ("bat,ac" to enable, "0" to disable), debug.hc_log.
 //  hcpl1=bat,ac (e.g. hcpl1=55,157 or hcpl1=0,msr): package PL1 in MCHBAR by power source, also on non-hybrid Intel
@@ -1182,29 +1183,20 @@ static void hcInstall(KernelPatcher &patcher) {
 		}
 	}
 	if (gLpeMask && !gEMask) lpeAsE("no E cores");   // e.g. 4P + 4LP-E: there is no middle tier to keep apart
+	else if (gLpeMask && !checkKernelArgument("-hclpe")) lpeAsE("-hclpe not set");
 	if (!gPMask || !effMask()) { gState = 4; hcLog("CPU types: P 0x%llx E 0x%llx LPE 0x%llx, need P and E", gPMask, gEMask, gLpeMask); return; }
 	hcLog("CPUs: P 0x%llx E 0x%llx LPE 0x%llx%s", gPMask, gEMask, gLpeMask, gLpeMask ? "" : " (two tiers)");
 	schedInstall(patcher, fn);
 	perfInstall(patcher);
 	labelInstall();
-	// power auto-mode: enabled by default (battery mode 4, AC mode 2) when LP-E cores are online, unless an explicit
-	// hcmode boot-arg asks for a fixed mode; hcpower=B,A or hcpower=0/off overrides. Off by default on P/E-only CPUs.
+	// power auto-mode: boot-arg hcpower=bat,ac (e.g. hcpower=4,2) enables auto-switching by power source
 	char pw[16] {};
-	bool powerGiven = false;
 	if (PE_parse_boot_argn("hcpower", pw, sizeof(pw))) {
 		int pb, pa;
-		if (!strcmp(pw, "0") || !strcmp(pw, "off")) {
-			gPowerAuto = false; powerGiven = true;
-			hcLog("power auto: off (hcpower)");
-		} else if (sscanf(pw, "%d,%d", &pb, &pa) == 2 && pb >= 0 && pb <= 4 && pa >= 0 && pa <= 4) {
-			gBatMode = pb; gAcMode = pa; gPowerAuto = true; powerGiven = true;
+		if (sscanf(pw, "%d,%d", &pb, &pa) == 2 && pb >= 0 && pb <= 4 && pa >= 0 && pa <= 4) {
+			gBatMode = pb; gAcMode = pa; gPowerAuto = true;
 			hcLog("power auto: bat=%d ac=%d", gBatMode, gAcMode);
 		}
-	}
-	int hm = 0;
-	if (!powerGiven && gLpeMask && !PE_parse_boot_argn("hcmode", &hm, sizeof(hm))) {
-		gPowerAuto = true;
-		hcLog("power auto: default on, bat=%d ac=%d", gBatMode, gAcMode);
 	}
 	sysctl_register_oid(&sysctl__debug_hc_power);
 	if (gState == 1) {
