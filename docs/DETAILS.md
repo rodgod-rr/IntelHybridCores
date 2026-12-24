@@ -99,8 +99,9 @@ The MMIO RAPL limit is at `MCHBAR + 0x59A0` (PL1 in bits 14:0 with enable bit 15
 ## Panther Lake / LP-E cores
 
 Panther Lake adds Low-Power E-cores (LP-E) on a separate low-power island (4P + 8E + 4LP-E on the Core Ultra X7 358H).
-Everything in this section is additional to the P/E behavior above and is branched on `gLpeMask != 0`; without LP-E
-online (for example `cpus=12`) the upstream two-tier masks, `hw.perflevel1` layout and hook set run unchanged.
+Everything in this section needs the boot-arg `-hclpe`. LP-E cores count as E-cores (two tiers, no pset steering, no
+`perflevel2`) without it, on chips with no regular E-cores (4P + 4LP-E), and when the strict part did not verify the
+kernel offsets at boot, since the tier reads `processor.pset` in the hooks. `debug.hc_log` says which case applied.
 
 ### Detection
 An Atom core (CPUID leaf `0x1A` type `0x20`) **with no L3 cache** (CPUID leaf 4 subleaf 3 `EAX == 0`) is LP-E; an
@@ -111,20 +112,21 @@ Offline CPUs are never probed, so `cpus=12` produces `LPE 0x0` and the two-tier 
 ### Scheduling policy
 With LP-E online the QoS buckets become:
 
-| QoS | Normal modes 1–3 | Low-power modes 4/5 |
+| QoS | Normal modes 1–3 | Low-power mode 4 |
 |---|---|---|
 | `MAINTENANCE` (1) | LP-E → E → P | LP-E → E → P |
 | `BACKGROUND` (2), `UTILITY` (3) in modes ≥ 3 | E → P → LP-E | LP-E → E → P |
 | foreground (unspecified/legacy/user-initiated/user-interactive) | P → E → LP-E | P → E → LP-E |
 
-Mode 4 keeps background strictly on E-class cores (E + LP-E); mode 5 only on LP-E (needs LP-E, degrades to 4). The
-`hcboost` starvation guard covers both. Keeping normal background on E avoids putting boot daemons and ordinary
+Mode 4 keeps background strictly on E-class cores (E + LP-E), with the `hcboost` starvation guard. A P-core refuses
+background only if its pset has an E-class core: each pset has its own run queue, so if all its cores refused, the thread
+would wait for another pset to steal it. For the same reason there is no "LP-E only" mode. Keeping normal background on E avoids putting boot daemons and ordinary
 background work on the slower LP-E cores; LP-E is used for maintenance and explicit low-power modes. This differs
 from Linux EAS (`intel_pstate` `hybrid_get_cost`), which loads LPE first for light work because it has a capacity and
 energy model; OpenBSD blocks LP-E by default (`sched_blockcpu`).
 
 `chHook` fills the two `choose_processor_smt` masks per pset: class 1 gets `pref = LP-E`, `mig = P | E` for
-`MAINTENANCE` or modes 4/5, or `pref = E`, `mig = LP-E` for normal background/utility; foreground gets `pref = P`,
+`MAINTENANCE` or mode 4, or `pref = E`, `mig = LP-E` for normal background/utility; foreground gets `pref = P`,
 `mig = E | LP-E` (plus contended P HT siblings and throughput as before). A post-check corrects the kernel's
 last-CPU idle-hint fast path to the exact tier order.
 
@@ -139,15 +141,16 @@ idle post-check and `bestEffCpu` therefore filter candidates by `fld(r, kProcPse
 `choose_starting_pset` normally starts a thread in its last CPU's pset, which made a foreground thread that once
 spilled to LP-E stay there while P cores were idle. The kext hooks `_choose_starting_pset` when LP-E is online
 (prologue checked; the `thread->affinity_set` offset is read from the `48 8b 86 <disp32> ... 48 85 c0` bytes,
-`0x570` on 25G342): class 2 starts in the P/P+E pset; class 1 starts in the LP-E pset for `MAINTENANCE` and modes 4/5,
+`0x570` on 25G342): class 2 starts in the P/P+E pset; class 1 starts in the LP-E pset for `MAINTENANCE` and mode 4,
 and in the E pset otherwise. Realtime threads, `affinity_set != NULL`, and systems without LP-E are left alone. This
 is only a preference: `choose_processor_smt` still walks `next_pset` when the first pset has no candidate.
 
 ### perflevel2 and labels
 The kernel statically registers only `hw.perflevel0` and `hw.perflevel1`; there is no `perflevel2` node even on
 Apple Silicon. When LP-E is online the kext clones the `perflevel1` node and its 11 children with `arg1 = 2`, clears
-`CTLFLAG_PERMANENT`, registers them under `hw` with `MachInfo::setKernelWriting` enabled (the `hw` node is not
-extensible), and makes `hw.nperflevels` return `3`: level 0 = P "Performance", level 1 = E "Efficiency", level 2 =
+`CTLFLAG_PERMANENT` and registers the children in its own list. The `hw` node is not extensible, so the new node is
+linked at the end of its list with one store while `MachInfo::setKernelWriting` is enabled (`sysctl_register_oid` cannot
+run there: it takes a lock that can sleep, with interrupts off), and the kext makes `hw.nperflevels` return `3`: level 0 = P "Performance", level 1 = E "Efficiency", level 2 =
 LP-E "Low Power". Totals (`hw.physicalcpu(_max)` and corrected `machdep.cpu` totals) sum all three levels. Without
 LP-E the two-level layout is unchanged.
 
@@ -157,7 +160,7 @@ accepts for Apple `hw.cpufamily` `0xf76c5b1a` (otherwise it logs `### Unsupporte
 therefore labelled `'E'`. The kext does not spoof `hw.cpufamily`: it is read by Rosetta, dyld and many apps, and the
 resulting label would be "Optimized", not LP-E.
 
-### Test results (Core Ultra X7 358H, macOS 26.7.3 / 25G342, kext 0.6.0)
+### Test results (Core Ultra X7 358H, macOS 26.7.3 / 25G342, original version of #7)
 4P + 8E + 4LP-E, 16 logical CPUs online, `P 0xf E 0xff0 LPE 0xf000`, `hw.nperflevels=3`,
 `hw.perflevel0/1/2.physicalcpu = 4 / 8 / 4`, `hw.physicalcpu=16`.
 
@@ -174,22 +177,20 @@ Notes from testing: a hard freeze while building an iGPU driver left no panic lo
 boot-args and disappear with `cpus=12`.
 
 ## Power source notifications (all CPUs)
-Battery/AC switching is event-driven for all CPUs since 0.6.0, replacing the old 5 s poll described above. General
+Battery/AC switching is event-driven for all CPUs since 0.5.2, replacing the old 5 s poll described above. General
 interest on `IOPMPowerSource` (`kIOPMMessageBatteryStatusHasChanged`) and on `IOPMrootDomain`
 (`kIOMessageSystemHasPoweredOn` / `kIOMessageSystemWillPowerOn`) drive the check, and a 60 s `thread_call` watchdog
 re-reads the source as a fallback; the 5 s `hcpl1` re-apply timer is separate. `debug.hc_stat`'s `ev pwr` / `ev wake`
 counters count callbacks received on those subscriptions (watchdog ticks do not count) and zero with the others.
 
-With LP-E online, battery/AC auto mode defaults to battery `4`, AC `2`. An explicit `hcmode=` boot-arg keeps a fixed
-mode; `hcpower=B,A` overrides, and `hcpower=0`/`off` or `sysctl debug.hc_power=0` disables auto. P/E-only CPUs keep
-the upstream default (auto off).
+Battery/AC auto mode is off unless `hcpower=B,A` or `sysctl debug.hc_power="B,A"` turns it on, with or without LP-E.
 
 macOS Low Power Mode (System Settings → Battery) is **not** synchronized. powerd owns it in user space and broadcasts
 the Darwin notification `com.apple.system.lowpowermode` / `com.apple.powerd.lowpowermode.*`; no kernel-visible
 property or IOKit message was found in `IOPMrootDomain`, `sysctl` or the kernel binary when it is enabled. Syncing it
 would need a small user-space helper writing a sysctl/IOKit property to the kext, or polling a private preference.
 
-### Power source test results (Core Ultra X7 358H, macOS 26.7.3 / 25G342, kext 0.6.0)
+### Power source test results (Core Ultra X7 358H, macOS 26.7.3 / 25G342, original version of #7)
 | Check | Result |
 |---|---|
 | Battery → AC | `power battery -> mode 4` then `power AC -> mode 2` immediately; `ev pwr` increments |

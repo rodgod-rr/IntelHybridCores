@@ -99,9 +99,9 @@ O limite RAPL em MMIO fica em `MCHBAR + 0x59A0` (PL1 nos bits 14:0 com o bit 15 
 ## Panther Lake / núcleos LP-E
 
 O Panther Lake adiciona núcleos E de baixo consumo (LP-E) numa ilha de baixo consumo separada (4P + 8E + 4LP-E no
-Core Ultra X7 358H). Tudo nesta seção é adicional ao comportamento P/E acima e fica atrás de `gLpeMask != 0`; sem
-LP-E online (por exemplo `cpus=12`) as máscaras originais de duas faixas, o layout de `hw.perflevel1` e o conjunto de
-ganchos rodam sem mudança.
+Core Ultra X7 358H). Tudo nesta seção exige o boot-arg `-hclpe`. Os LP-E contam como E (duas faixas, sem guiar o
+pset, sem `perflevel2`) sem ele, em chips sem núcleos E comuns (4P + 4LP-E) e quando a parte estrita não conferiu os
+offsets do kernel no boot, porque a faixa lê `processor.pset` nos ganchos. O `debug.hc_log` diz qual caso valeu.
 
 ### Detecção
 Um núcleo Atom (CPUID folha `0x1A` tipo `0x20`) **sem cache L3** (CPUID folha 4 subfolha 3 `EAX == 0`) é LP-E; um
@@ -112,20 +112,21 @@ sondados, então `cpus=12` produz `LPE 0x0` e o caminho de duas faixas.
 ### Política de escalonamento
 Com LP-E online as faixas de QoS ficam:
 
-| QoS | Modos normais 1–3 | Modos de baixo consumo 4/5 |
+| QoS | Modos normais 1–3 | Modo de baixo consumo 4 |
 |---|---|---|
 | `MAINTENANCE` (1) | LP-E → E → P | LP-E → E → P |
 | `BACKGROUND` (2), `UTILITY` (3) em modos ≥ 3 | E → P → LP-E | LP-E → E → P |
 | primeiro plano (unspecified/legacy/user-initiated/user-interactive) | P → E → LP-E | P → E → LP-E |
 
-O modo 4 mantém o fundo estritamente em núcleos classe E (E + LP-E); o modo 5 só em LP-E (exige LP-E, cai para 4). A
-proteção `hcboost` cobre ambos. Manter o fundo normal em E evita pôr daemons de boot e fundo comum nos LP-E mais
+O modo 4 mantém o fundo estritamente em núcleos classe E (E + LP-E), com a proteção `hcboost`. Um núcleo P só recusa o
+fundo se o pset dele tiver um núcleo classe E: cada pset tem a própria fila, e se todos os núcleos dele recusassem, a
+thread ficaria à espera de outro pset roubá-la. Pelo mesmo motivo não há um modo "só LP-E". Manter o fundo normal em E evita pôr daemons de boot e fundo comum nos LP-E mais
 lentos; os LP-E ficam para manutenção e modos explícitos de baixo consumo. Diferente do EAS do Linux (`intel_pstate`
 `hybrid_get_cost`), que carrega LPE primeiro para trabalho leve por ter modelo de capacidade/energia; o OpenBSD
 bloqueia LP-E por padrão (`sched_blockcpu`).
 
 O `chHook` preenche as duas máscaras do `choose_processor_smt` por pset: classe 1 recebe `pref = LP-E`, `mig = P | E`
-para `MAINTENANCE` ou modos 4/5, ou `pref = E`, `mig = LP-E` para fundo/utility normal; primeiro plano recebe
+para `MAINTENANCE` ou modo 4, ou `pref = E`, `mig = LP-E` para fundo/utility normal; primeiro plano recebe
 `pref = P`, `mig = E | LP-E` (mais irmãs P de HT disputadas e throughput como antes). Uma conferência depois da
 chamada corrige a dica ociosa do último CPU para a ordem exata das faixas.
 
@@ -140,14 +141,16 @@ escalonador (panic de ticket lock em `thread_setrun`).
 O `choose_starting_pset` normalmente começa a thread no pset do último CPU, o que prendia uma thread de primeiro plano
 que caísse em LP-E lá mesmo com núcleos P livres. O kext engancha `_choose_starting_pset` quando há LP-E (prólogo
 verificado; o offset de `thread->affinity_set` é lido dos bytes `48 8b 86 <disp32> ... 48 85 c0`, `0x570` no
-25G342): classe 2 começa no pset P/P+E; classe 1 no pset LP-E para `MAINTENANCE` e modos 4/5, e no pset E nos demais.
+25G342): classe 2 começa no pset P/P+E; classe 1 no pset LP-E para `MAINTENANCE` e modo 4, e no pset E nos demais.
 Threads de tempo real, `affinity_set != NULL` e sistemas sem LP-E ficam como estão. É só uma preferência: o
 `choose_processor_smt` ainda percorre `next_pset` quando o primeiro pset não tem candidato.
 
 ### perflevel2 e rótulos
 O kernel registra estaticamente só `hw.perflevel0` e `hw.perflevel1`; não existe nó `perflevel2` nem em Apple Silicon.
-Com LP-E online o kext clona o nó `perflevel1` e seus 11 filhos com `arg1 = 2`, limpa `CTLFLAG_PERMANENT`, registra
-sob `hw` com `MachInfo::setKernelWriting` ligado (o nó `hw` não é extensível) e faz `hw.nperflevels` devolver `3`:
+Com LP-E online o kext clona o nó `perflevel1` e seus 11 filhos com `arg1 = 2`, limpa `CTLFLAG_PERMANENT` e
+registra os filhos numa lista própria. O nó `hw` não é extensível, então o nó novo é ligado no fim da lista com uma única
+escrita, com `MachInfo::setKernelWriting` ligado (o `sysctl_register_oid` não pode rodar ali: pega uma trava que pode
+dormir, com as interrupções desligadas). O kext também faz `hw.nperflevels` devolver `3`:
 nível 0 = P "Performance", nível 1 = E "Efficiency", nível 2 = LP-E "Low Power". Os totais (`hw.physicalcpu(_max)` e
 totais corrigidos de `machdep.cpu`) somam os três níveis. Sem LP-E o layout de dois níveis fica igual.
 
@@ -157,7 +160,7 @@ para `hw.cpufamily` Apple `0xf76c5b1a` (senão registra `### Unsupported configu
 rótulo `'E'`. O kext não falsifica `hw.cpufamily`: ele é lido pelo Rosetta, dyld e muitos apps, e o rótulo resultante
 seria "Optimized", não LP-E.
 
-### Resultados de teste (Core Ultra X7 358H, macOS 26.7.3 / 25G342, kext 0.6.0)
+### Resultados de teste (Core Ultra X7 358H, macOS 26.7.3 / 25G342, versão original da #7)
 4P + 8E + 4LP-E, 16 CPUs lógicas online, `P 0xf E 0xff0 LPE 0xf000`, `hw.nperflevels=3`,
 `hw.perflevel0/1/2.physicalcpu = 4 / 8 / 4`, `hw.physicalcpu=16`.
 
@@ -174,15 +177,14 @@ com o escalonamento de CPU (a base estática `cpus=12` sem LP-E também foi usad
 somem com `cpus=12`.
 
 ## Notificações de fonte de energia (todas as CPUs)
-A troca bateria/tomada é orientada a eventos em todas as CPUs desde a 0.6.0, substituindo a antiga sondagem de 5 s
+A troca bateria/tomada é orientada a eventos em todas as CPUs desde a 0.5.2, substituindo a antiga sondagem de 5 s
 descrita acima. General interest no `IOPMPowerSource` (`kIOPMMessageBatteryStatusHasChanged`) e no `IOPMrootDomain`
 (`kIOMessageSystemHasPoweredOn` / `kIOMessageSystemWillPowerOn`) disparam a verificação, e um watchdog `thread_call`
 de 60 s relê a fonte como reserva; o timer de 5 s do `hcpl1` é separado. Os contadores `ev pwr` / `ev wake` do
 `debug.hc_stat` contam callbacks recebidos nessas assinaturas (ticks do watchdog não contam) e zeram com os demais.
 
-Com LP-E online, o modo automático bateria/tomada padrão é bateria `4`, tomada `2`. Um boot-arg `hcmode=` explícito
-mantém um modo fixo; `hcpower=B,A` sobrescreve, e `hcpower=0`/`off` ou `sysctl debug.hc_power=0` desliga o automático.
-CPUs só P/E mantêm o padrão original (automático desligado).
+O modo automático bateria/tomada fica desligado até que `hcpower=B,T` ou `sysctl debug.hc_power="B,T"` o ligue, com ou
+sem LP-E.
 
 O Modo de Baixo Consumo do macOS (Ajustes do Sistema → Bateria) **não** é sincronizado. O powerd cuida dele no user
 space e difunde a notificação Darwin `com.apple.system.lowpowermode` / `com.apple.powerd.lowpowermode.*`; nenhuma
@@ -190,7 +192,7 @@ propriedade ou mensagem IOKit visível no kernel foi encontrada em `IOPMrootDoma
 quando ativado. Sincronizar exigiria um pequeno helper de user space gravando um sysctl/IOKit no kext, ou sondar uma
 preferência privada.
 
-### Resultados de teste da fonte de energia (Core Ultra X7 358H, macOS 26.7.3 / 25G342, kext 0.6.0)
+### Resultados de teste da fonte de energia (Core Ultra X7 358H, macOS 26.7.3 / 25G342, versão original da #7)
 | Verificação | Resultado |
 |---|---|
 | Bateria → tomada | `power battery -> mode 4` e depois `power AC -> mode 2` na hora; `ev pwr` sobe |

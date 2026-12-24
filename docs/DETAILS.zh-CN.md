@@ -7,8 +7,8 @@
 
 **电池 ↔ 电源：** 启动参数 `hcpower=B,A`（例如 `hcpower=4,2`）让电池使用模式 B、接电源使用模式 A；运行时可用
 `sysctl debug.hc_power="4,2"` 开启，`"0"` 关闭。只有电源来源变化时模式才会切换，因此手动设置的
-`debug.hc_mode` 会保持到下一次插拔电源。没有 LP-E 时模式 5 会回退到模式 4；严格模式钩子不可用时模式 4 会回退
-到模式 3。0.6.0 起电源来源检测改为事件驱动（见 Panther Lake 一节）。
+`debug.hc_mode` 会保持到下一次插拔电源。严格模式钩子不可用时模式 4 会回退
+到模式 3。0.5.2 起电源来源检测改为事件驱动（见 Panther Lake 一节）。
 
 **封装 PL1（可选，默认关闭；自 0.4.0 起）：** 许多笔记本 BIOS 在 RAPL 限制的 MMIO 副本（`MCHBAR + 0x59A0`）中
 把封装长期功耗限制（PL1）设成 TDP，把真正的限制留给厂商的 Windows 软件（Intel DTT 和 OEM 工具会在接电源时
@@ -175,9 +175,9 @@ MMIO RAPL 限制位于 `MCHBAR + 0x59A0`（PL1 在第 14:0 位及使能位 15，
 
 ## Panther Lake / LP-E 核
 
-Panther Lake 在独立的低功耗岛上增加了低功耗 E 核（LP-E；Core Ultra X7 358H 为 4P + 8E + 4LP-E）。本节内容是对
-上面 P/E 行为的补充，全部位于 `gLpeMask != 0` 分支之后；没有 LP-E 在线时（例如 `cpus=12`），上游的两层掩码、
-`hw.perflevel1` 布局和 hook 集合保持不变。
+Panther Lake 在独立的低功耗岛上增加了低功耗 E 核（LP-E；Core Ultra X7 358H 为 4P + 8E + 4LP-E）。本节内容
+都需要启动参数 `-hclpe`。没有该参数、芯片没有普通 E 核（4P + 4LP-E），或严格部分在启动时未能验证内核偏移时（该档位的
+hook 会读取 `processor.pset`），LP-E 按 E 核处理：两层、不引导 pset、没有 `perflevel2`。`debug.hc_log` 会说明是哪种情况。
 
 ### 识别
 类型为 Atom（CPUID 叶 `0x1A` 类型 `0x20`）且**没有 L3 缓存**（CPUID 叶 4 子叶 3 `EAX == 0`）的核心是 LP-E；
@@ -188,18 +188,18 @@ Panther Lake 在独立的低功耗岛上增加了低功耗 E 核（LP-E；Core U
 ### 调度策略
 有 LP-E 在线时，QoS 分桶变为：
 
-| QoS | 普通模式 1–3 | 低功耗模式 4/5 |
+| QoS | 普通模式 1–3 | 低功耗模式 4 |
 |---|---|---|
 | `MAINTENANCE`（1） | LP-E → E → P | LP-E → E → P |
 | `BACKGROUND`（2）、模式 ≥3 的 `UTILITY`（3） | E → P → LP-E | LP-E → E → P |
 | 前台（unspecified/legacy/user-initiated/user-interactive） | P → E → LP-E | P → E → LP-E |
 
-模式 4 把后台严格限制在 E 类核（E + LP-E）；模式 5 仅限制在 LP-E（需要 LP-E，否则回退到 4）。`hcboost` 防饥饿保护
-同时覆盖两者。普通后台保持 E 优先，避免启动守护进程和普通后台工作落到较慢的 LP-E 上；LP-E 用于维护任务和显式
+模式 4 把后台严格限制在 E 类核（E + LP-E），并有 `hcboost` 防饥饿保护。只有所在 pset 中有 E 类核的 P 核才会拒绝后台
+线程：每个 pset 有自己的运行队列，如果其中所有核心都拒绝，线程只能等待其他 pset 来窃取。因此也没有“仅 LP-E”模式。普通后台保持 E 优先，避免启动守护进程和普通后台工作落到较慢的 LP-E 上；LP-E 用于维护任务和显式
 低功耗模式。这与 Linux EAS（`intel_pstate` 的 `hybrid_get_cost`）不同：Linux 有容量和能耗模型，会让轻载优先
 LPE；OpenBSD 默认用 `sched_blockcpu` 屏蔽 LP-E。
 
-`chHook` 按 pset 填充 `choose_processor_smt` 的两个掩码：class 1 在 `MAINTENANCE` 或模式 4/5 下得到
+`chHook` 按 pset 填充 `choose_processor_smt` 的两个掩码：class 1 在 `MAINTENANCE` 或模式 4 下得到
 `pref = LP-E`、`mig = P | E`，普通后台/utility 得到 `pref = E`、`mig = LP-E`；前台得到 `pref = P`、
 `mig = E | LP-E`（以及原有的 P 核 HT 竞争副线程和吞吐量变体）。事后检查会纠正内核“上次 CPU 空闲提示”快速路径，
 强制精确的档位顺序。
@@ -214,13 +214,14 @@ pset 锁未被持有的 processor 会破坏调度器（表现为 `thread_setrun`
 `choose_starting_pset` 默认从线程上次 CPU 所在的 pset 开始，这会让一度溢出到 LP-E 的前台线程在 P 核空闲时仍留在
 LP-E。kext 在 LP-E 在线时挂钩 `_choose_starting_pset`（校验函数序言；`thread->affinity_set` 偏移从
 `48 8b 86 <disp32> ... 48 85 c0` 字节中读取，25G342 上为 `0x570`）：class 2 从 P/P+E pset 开始；class 1 在
-`MAINTENANCE` 和模式 4/5 下从 LP-E pset 开始，其余从 E pset 开始。实时线程、`affinity_set != NULL` 以及没有
+`MAINTENANCE` 和模式 4 下从 LP-E pset 开始，其余从 E pset 开始。实时线程、`affinity_set != NULL` 以及没有
 LP-E 的系统不受影响。这只是起始偏好：第一个 pset 没有候选时，`choose_processor_smt` 仍会遍历 `next_pset`。
 
 ### perflevel2 与标签
 内核只静态注册 `hw.perflevel0` 和 `hw.perflevel1`；即使 Apple Silicon 也没有 `perflevel2` 节点。LP-E 在线时，
-kext 克隆 `perflevel1` 节点及其 11 个子节点，设置 `arg1 = 2`，清除 `CTLFLAG_PERMANENT`，在开启
-`MachInfo::setKernelWriting` 的情况下注册到 `hw` 下（`hw` 节点不是可扩展节点），并让 `hw.nperflevels` 返回
+kext 克隆 `perflevel1` 节点及其 11 个子节点，设置 `arg1 = 2`，清除 `CTLFLAG_PERMANENT`，并把
+子节点注册到自己的列表。`hw` 节点不可扩展，因此在开启 `MachInfo::setKernelWriting` 时用一次写入把新节点链接到列表末尾
+（此时中断关闭，不能调用会获取可睡眠锁的 `sysctl_register_oid`），并让 `hw.nperflevels` 返回
 `3`：级别 0 = P "Performance"，级别 1 = E "Efficiency"，级别 2 = LP-E "Low Power"。总数
 （`hw.physicalcpu(_max)` 和修正后的 `machdep.cpu` 总数）相加三个级别。没有 LP-E 时保持两级别布局。
 
@@ -229,7 +230,7 @@ kext 克隆 `perflevel1` 节点及其 11 个子节点，设置 `arg1 = 2`，清�
 `0xf76c5b1a` 接受 `'M'`（否则打印 `### Unsupported configuration!!`）。因此 LP-E 显示为 `'E'`。kext 不伪造
 `hw.cpufamily`：Rosetta、dyld 和许多程序都会读取它，而且即使伪造，标签也只会是 "Optimized" 而不是 LP-E。
 
-### 实测结果（Core Ultra X7 358H，macOS 26.7.3 / 25G342，kext 0.6.0）
+### 实测结果（Core Ultra X7 358H，macOS 26.7.3 / 25G342，#7 的原始版本）
 4P + 8E + 4LP-E，16 个逻辑 CPU 全部在线，`P 0xf E 0xff0 LPE 0xf000`，`hw.nperflevels=3`，
 `hw.perflevel0/1/2.physicalcpu = 4 / 8 / 4`，`hw.physicalcpu=16`。
 
@@ -245,22 +246,20 @@ kext 克隆 `perflevel1` 节点及其 11 个子节点，设置 `arg1 = 2`，清�
 `cpus=12` 配置做过对比）；普通启动参数下 LP-E 在线，使用 `cpus=12` 时离线。
 
 ## 电源来源消息（所有 CPU）
-自 0.6.0 起，所有 CPU 的电池/电源切换都改为事件驱动，取代上文所述的 5 秒轮询。`IOPMPowerSource` 的 general
+自 0.5.2 起，所有 CPU 的电池/电源切换都改为事件驱动，取代上文所述的 5 秒轮询。`IOPMPowerSource` 的 general
 interest（`kIOPMMessageBatteryStatusHasChanged`）和 `IOPMrootDomain` 的唤醒消息（`kIOMessageSystemHasPoweredOn` /
 `kIOMessageSystemWillPowerOn`）触发检查，60 秒 `thread_call` 看门狗重新读取电源作为兜底；`hcpl1` 的 5 秒重新
 应用定时器是独立的。`debug.hc_stat` 中的 `ev pwr` / `ev wake` 统计这两个订阅收到的回调次数（看门狗 tick 不
 计入），并随其他计数器一起清零。
 
-有 LP-E 在线时，电池/电源自动模式默认为电池 `4`、接电源 `2`。显式 `hcmode=` 启动参数会保持固定模式；
-`hcpower=B,A` 可覆盖，`hcpower=0`/`off` 或 `sysctl debug.hc_power=0` 关闭自动切换。纯 P/E CPU 保持上游默认
-（自动关闭）。
+无论有没有 LP-E，电池/电源自动模式都默认关闭，需用 `hcpower=B,A` 或 `sysctl debug.hc_power="B,A"` 开启。
 
 macOS 低电量模式（系统设置 → 电池）**尚未同步**。powerd 在用户态管理它并广播 Darwin 通知
 `com.apple.system.lowpowermode` / `com.apple.powerd.lowpowermode.*`；开启时在 `IOPMrootDomain`、`sysctl` 或内核
 二进制中没有找到内核可见属性或 IOKit 消息。同步它需要一个小用户态 helper 向 kext 写 sysctl/IOKit 属性，或轮询
 私有偏好设置。
 
-### 电源来源测试结果（Core Ultra X7 358H，macOS 26.7.3 / 25G342，kext 0.6.0）
+### 电源来源测试结果（Core Ultra X7 358H，macOS 26.7.3 / 25G342，#7 的原始版本）
 | 检查项 | 结果 |
 |---|---|
 | 电池 → 电源 | 立即出现 `power battery -> mode 4`，随后 `power AC -> mode 2`；`ev pwr` 增加 |

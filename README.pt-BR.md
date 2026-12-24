@@ -63,6 +63,7 @@ Threads de tempo real (áudio, vídeo) nunca são mexidas. Uma tarefa de fundo p
 | `hcpower=B,T` | `debug.hc_power` | desligado | Modo B na bateria, T na tomada |
 | `hcboost=N` | `debug.hc_boost` | desligado | Proteção do modo 4: afrouxa o modo estrito depois de N recusas em 100 ms |
 | `hcpl1=B,T` | `debug.hc_pl1` | desligado | PL1 do pacote em watts na bateria/tomada (`0` = BIOS, `msr` = copia o MSR 0x610) |
+| `-hclpe` | | desligado | Mantém os núcleos LP-E (Panther Lake) como terceira faixa |
 | `-hctput` | `debug.hc_tput` | desligado | Throughput: núcleos E antes das irmãs HT dos P |
 | `-hcsmtoff` | `debug.hc_smt` | ligado | Cuidado com o HyperThreading |
 | `hcperf=N` | `debug.hc_perf` | 2 | Quais totais de núcleos são corrigidos |
@@ -96,14 +97,15 @@ fica desligado. Tenha um pendrive de socorro à mão.
 
 O Panther Lake adiciona um terceiro tipo de núcleo, os E de baixo consumo (LP-E). O kext os identifica por CPUID
 (tipo Atom sem cache L3: CPUID.1A tipo `0x20` e CPUID.4.3 `EAX == 0`, a mesma regra do Linux e do OpenBSD) e os
-mantém numa faixa `LPE` separada. Todo caminho LP-E fica atrás de `gLpeMask != 0`: sem LP-E online (ex.: boot-arg
-`cpus=12`) o comportamento original de duas faixas P/E não muda.
+mantém numa faixa `LPE` separada quando o boot-arg **`-hclpe`** está presente. A faixa vem desligada porque só foi
+testada em uma máquina. Sem `-hclpe`, em chips sem núcleos E comuns (4P + 4LP-E) ou se os offsets do kernel de que ela
+precisa não forem conferidos no boot, os LP-E contam como E e vale o comportamento de duas faixas.
 
-Com LP-E online:
+Com `-hclpe` e LP-E online:
 
 - `MAINTENANCE` (QoS 1) prefere **LP-E → E → P**; `BACKGROUND`/`UTILITY` normais preferem **E → P → LP-E** (boot e
-  fundo comum ficam nos E); primeiro plano prefere **P → E → LP-E**. Modos de baixo consumo 4/5 preferem LP-E primeiro
-  (modo 4: fundo só em classe E; modo 5: só LP-E; modo 5 cai para 4 sem LP-E).
+  fundo comum ficam nos E); primeiro plano prefere **P → E → LP-E**. O modo 4 prefere LP-E primeiro e mantém
+  o fundo só em núcleos classe E (E + LP-E).
 - `hw.nperflevels` é `3`: `hw.perflevel0` Performance (P), `hw.perflevel1` Efficiency (E), `hw.perflevel2` Low Power
   (LP-E). O kernel registra estaticamente só dois nós de perflevel; o kext cria `perflevel2` com LP-E online. O
   Monitor de Atividade rotula LP-E como Efficiency (`E`); o terceiro tipo `M`/Optimized só é aceito para
@@ -115,6 +117,8 @@ Com LP-E online:
   `P / E / LPE`.
 
 ### Resultados no Panther Lake (Core Ultra X7 358H, macOS 26.7.3)
+
+Medidos por [@laeo](https://github.com/laeo) com a versão original da #7, antes das mudanças da 0.5.2.
 
 4P + 8E + 4LP-E, 16 CPUs lógicas, todas online (`P 0xf E 0xff0 LPE 0xf000`), `hw.nperflevels=3`,
 `hw.perflevel0/1/2.physicalcpu = 4 / 8 / 4`:
@@ -130,12 +134,11 @@ log de boot visivelmente mais lento que `cpus=12` (~0,2–0,5 s até o WindowSer
 
 ## Notificações de fonte de energia (todas as CPUs)
 
-A troca bateria/tomada é orientada a eventos em todas as CPUs desde a 0.6.0, substituindo a antiga sondagem de 5 s da
+A troca bateria/tomada é orientada a eventos em todas as CPUs desde a 0.5.2, substituindo a antiga sondagem de 5 s da
 bateria. O kext registra general interest no `IOPMPowerSource` (`kIOPMMessageBatteryStatusHasChanged`) e no
 `IOPMrootDomain` (`kIOMessageSystemHasPoweredOn` / `kIOMessageSystemWillPowerOn`), com um watchdog `thread_call` de
-60 s como reserva. Com LP-E online, o modo automático padrão é bateria `4` / tomada `2`, a menos que um boot-arg
-`hcmode=` fixe o modo; `hcpower=B,A` sobrescreve e `hcpower=0`/`off` ou `sysctl debug.hc_power=0` desliga. CPUs só P/E
-mantêm o automático desligado por padrão. `debug.hc_stat` adiciona os contadores de callback `ev pwr` / `ev wake`. O
+60 s como reserva. O modo automático fica desligado até que `hcpower=B,T` ou
+`sysctl debug.hc_power="B,T"` o ligue. `debug.hc_stat` adiciona os contadores de callback `ev pwr` / `ev wake`. O
 Modo de Baixo Consumo do macOS (Ajustes do Sistema → Bateria) não é sincronizado: o macOS só o expõe ao user space
 (`powerd` / `com.apple.system.lowpowermode`), sem propriedade ou mensagem IOKit visível ao kernel.
 
@@ -164,6 +167,7 @@ Obrigado a todos que testaram, relataram e corrigiram:
 - [@vikenzo196](https://github.com/vikenzo196): relato do i9-13900H (6P + 8E) com números de consumo e a nota do `ctrsmt=full` (#1).
 - [@Unreal-3D](https://github.com/Unreal-3D): relato do i7-12700F (8P + 4E) (#2).
 - [@JasonBournehu](https://github.com/JasonBournehu): achou e analisou a corrida no boot corrigida na 0.5.1 (#5).
+- [@laeo](https://github.com/laeo): faixa LP-E do Panther Lake, troca bateria/tomada por evento e a documentação em chinês (#7).
 
 ## Licença e créditos
 

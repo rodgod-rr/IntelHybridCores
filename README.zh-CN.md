@@ -65,6 +65,7 @@ Intel E 核在睿频下不如 Apple Silicon 的 E 核高效。空闲时两种模
 | `hcpower=B,A` | `debug.hc_power` | 关 | 电池使用模式 B，接电源使用模式 A |
 | `hcboost=N` | `debug.hc_boost` | 关 | 模式 4 保护：每 100 ms 内超过 N 次拒绝后放宽严格模式 |
 | `hcpl1=B,A` | `debug.hc_pl1` | 关 | 电池/接电源时的封装 PL1 瓦数（`0` = BIOS，`msr` = 复制 MSR 0x610） |
+| `-hclpe` | | 关闭 | 把 LP-E 核（Panther Lake）作为独立的第三档 |
 | `-hctput` | `debug.hc_tput` | 关 | 吞吐优先：E 核排在 P 核 HT 兄弟线程之前 |
 | `-hcsmtoff` | `debug.hc_smt` | 开 | 超线程感知 |
 | `hcperf=N` | `debug.hc_perf` | 2 | 修正哪些核心总数 |
@@ -97,14 +98,15 @@ sysctl debug.hc_selftest debug.hc_stat hw.nperflevels hw.physicalcpu
 ## Panther Lake / LP-E 核
 
 Panther Lake 增加了第三类核心：低功耗 E 核（LP-E）。kext 通过 CPUID 识别它们（Atom 类型且无 L3 缓存：CPUID.1A
-类型 `0x20` 且 CPUID.4.3 `EAX == 0`，与 Linux、OpenBSD 的规则相同），并把它们放入独立的 `LPE` 档位。所有
-LP-E 路径都在 `gLpeMask != 0` 之后：没有 LP-E 在线时（例如启动参数 `cpus=12`），原有的两层 P/E 行为完全不变。
+类型 `0x20` 且 CPUID.4.3 `EAX == 0`，与 Linux、OpenBSD 的规则相同），设置启动参数
+**`-hclpe`** 时把它们放入独立的 `LPE` 档位。该档位只在一台机器上测试过，因此默认关闭。没有 `-hclpe`、芯片没有普通
+E 核（4P + 4LP-E），或启动时无法验证所需的内核偏移时，LP-E 按 E 核处理，保持两层行为。
 
-有 LP-E 在线时：
+设置 `-hclpe` 且有 LP-E 在线时：
 
 - `MAINTENANCE`（QoS 1）优先 **LP-E → E → P**；普通 `BACKGROUND`/`UTILITY` 优先 **E → P → LP-E**（启动和普通
-  后台保持在 E 核）；前台优先 **P → E → LP-E**。低功耗模式 4/5 优先 LP-E（模式 4 后台严格限制在 E 类核，模式 5
-  仅 LP-E；没有 LP-E 时模式 5 回退到 4）。
+  后台保持在 E 核）；前台优先 **P → E → LP-E**。模式 4 优先 LP-E，并把后台严格限制在
+  E 类核（E + LP-E）。
 - `hw.nperflevels` 为 `3`：`hw.perflevel0` Performance（P）、`hw.perflevel1` Efficiency（E）、`hw.perflevel2`
   Low Power（LP-E）。内核只静态注册两个 perflevel 节点；有 LP-E 时由 kext 添加 `perflevel2`。活动监视器把 LP-E
   标记为 Efficiency（`E`）；它的 `M`/Optimized 第三类型只对 Apple `hw.cpufamily` `0xf76c5b1a` 有效。
@@ -114,6 +116,8 @@ LP-E 路径都在 `gLpeMask != 0` 之后：没有 LP-E 在线时（例如启动�
   `P / E / LPE`。
 
 ### Panther Lake 实测结果（Core Ultra X7 358H，macOS 26.7.3）
+
+由 [@laeo](https://github.com/laeo) 使用 #7 的原始版本测得，早于 0.5.2 的修改。
 
 4P + 8E + 4LP-E，16 个逻辑 CPU 全部在线（`P 0xf E 0xff0 LPE 0xf000`），`hw.nperflevels=3`，
 `hw.perflevel0/1/2.physicalcpu = 4 / 8 / 4`：
@@ -129,11 +133,10 @@ LP-E 路径都在 `gLpeMask != 0` 之后：没有 LP-E 在线时（例如启动�
 
 ## 电源来源消息（所有 CPU）
 
-自 0.6.0 起，所有 CPU 的电池/电源切换都改为事件驱动，取代旧的 5 秒电池轮询。kext 在 `IOPMPowerSource` 注册
+自 0.5.2 起，所有 CPU 的电池/电源切换都改为事件驱动，取代旧的 5 秒电池轮询。kext 在 `IOPMPowerSource` 注册
 general interest（`kIOPMMessageBatteryStatusHasChanged`），在 `IOPMrootDomain` 注册唤醒消息
 （`kIOMessageSystemHasPoweredOn` / `kIOMessageSystemWillPowerOn`），并以 60 秒 `thread_call` 看门狗兜底。
-有 LP-E 在线时，自动模式默认为电池 `4` / 接电源 `2`，除非显式 `hcmode=` 启动参数固定模式；`hcpower=B,A`
-可覆盖，`hcpower=0`/`off` 或 `sysctl debug.hc_power=0` 可关闭。纯 P/E CPU 默认保持自动关闭。`debug.hc_stat`
+自动模式默认关闭，需用 `hcpower=B,A` 或 `sysctl debug.hc_power="B,A"` 开启。`debug.hc_stat`
 增加 `ev pwr` / `ev wake` 回调计数。macOS 的低电量模式（系统设置 → 电池）尚未同步：它只暴露在用户态
 （`powerd` / `com.apple.system.lowpowermode`），没有内核可见属性或 IOKit 消息。
 
@@ -163,6 +166,7 @@ DEPS=/folder/with/MacKernelSDK+Lilu.kext bash build.sh
 - [@vikenzo196](https://github.com/vikenzo196)：i9-13900H（6P + 8E）功耗数据报告及 `ctrsmt=full` 说明（#1）。
 - [@Unreal-3D](https://github.com/Unreal-3D)：i7-12700F（8P + 4E）报告（#2）。
 - [@JasonBournehu](https://github.com/JasonBournehu)：发现并分析 0.5.1 修复的早期启动路由竞争问题（#5）。
+- [@laeo](https://github.com/laeo)：Panther Lake 的 LP-E 档位、事件驱动的电池/电源切换以及中文文档（#7）。
 
 ## 许可与致谢
 

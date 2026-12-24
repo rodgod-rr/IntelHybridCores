@@ -63,6 +63,7 @@ Real-time threads (audio, video) are never touched. A background thread promoted
 | `hcpower=B,A` | `debug.hc_power` | off | Mode B on battery, A on AC |
 | `hcboost=N` | `debug.hc_boost` | off | Mode 4 guard: relax strict mode after N refusals per 100 ms |
 | `hcpl1=B,A` | `debug.hc_pl1` | off | Package PL1 in watts on battery/AC (`0` = BIOS, `msr` = copy MSR 0x610) |
+| `-hclpe` | | off | Keep LP-E cores (Panther Lake) as a third tier |
 | `-hctput` | `debug.hc_tput` | off | Throughput: E-cores before P-core HT siblings |
 | `-hcsmtoff` | `debug.hc_smt` | on | HyperThreading awareness |
 | `hcperf=N` | `debug.hc_perf` | 2 | Which core totals are fixed |
@@ -96,14 +97,15 @@ stays off. Keep a rescue USB at hand.
 
 Panther Lake adds a third core type, Low-Power E-cores (LP-E). The kext detects them from CPUID (Atom type with no L3
 cache: CPUID.1A type `0x20` and CPUID.4.3 `EAX == 0`, the same rule Linux and OpenBSD use) and keeps them in a
-separate `LPE` tier. All LP-E paths are behind `gLpeMask != 0`: without LP-E online (e.g. boot-arg `cpus=12`) the
-original two-tier P/E behavior is unchanged.
+separate `LPE` tier when the boot-arg **`-hclpe`** is set. The tier is off by default because it was tested on one
+machine only. Without `-hclpe`, on chips with no regular E-cores (4P + 4LP-E), or if the kernel offsets it needs are not
+verified at boot, LP-E cores count as E-cores and the two-tier behavior applies.
 
-With LP-E cores online:
+With `-hclpe` and LP-E cores online:
 
 - `MAINTENANCE` (QoS 1) prefers **LP-E → E → P**; normal `BACKGROUND`/`UTILITY` prefer **E → P → LP-E** (boot and
-  ordinary background stay on E); foreground prefers **P → E → LP-E**. Low-power modes 4/5 prefer LP-E first (mode 4
-  background strictly E-class, mode 5 LP-E only; mode 5 degrades to 4 without LP-E).
+  ordinary background stay on E); foreground prefers **P → E → LP-E**. Mode 4 prefers LP-E first and keeps
+  background strictly on E-class cores (E + LP-E).
 - `hw.nperflevels` is `3`: `hw.perflevel0` Performance (P), `hw.perflevel1` Efficiency (E), `hw.perflevel2` Low Power
   (LP-E). The kernel statically registers only two perflevel nodes; the kext adds `perflevel2` when LP-E is online.
   Activity Monitor labels LP-E as Efficiency (`E`); its `M`/Optimized third type is only accepted for Apple
@@ -114,6 +116,8 @@ With LP-E cores online:
   `P / E / LPE`.
 
 ### Panther Lake test results (Core Ultra X7 358H, macOS 26.7.3)
+
+Measured by [@laeo](https://github.com/laeo) with the original version of #7, before the 0.5.2 changes.
 
 4P + 8E + 4LP-E, 16 logical CPUs, all online (`P 0xf E 0xff0 LPE 0xf000`), `hw.nperflevels=3`,
 `hw.perflevel0/1/2.physicalcpu = 4 / 8 / 4`:
@@ -129,12 +133,10 @@ visibly slower than `cpus=12` (about 0.2–0.5 s to WindowServer) and was replac
 
 ## Power source notifications (all CPUs)
 
-Battery/AC switching is event-driven for all CPUs since 0.6.0, replacing the old 5 s battery poll. The kext registers
+Battery/AC switching is event-driven for all CPUs since 0.5.2, replacing the old 5 s battery poll. The kext registers
 general interest on `IOPMPowerSource` (`kIOPMMessageBatteryStatusHasChanged`) and on `IOPMrootDomain`
 (`kIOMessageSystemHasPoweredOn` / `kIOMessageSystemWillPowerOn`), with a 60 s `thread_call` watchdog as a fallback.
-With LP-E online, auto mode defaults to battery `4` / AC `2` unless an explicit `hcmode=` boot-arg fixes the mode;
-`hcpower=B,A` overrides and `hcpower=0`/`off` or `sysctl debug.hc_power=0` disables it. P/E-only CPUs keep auto off by
-default. `debug.hc_stat` adds `ev pwr` / `ev wake` callback counters. macOS Low Power Mode (System Settings → Battery)
+Auto mode stays off unless `hcpower=B,A` or `sysctl debug.hc_power="B,A"` turns it on. `debug.hc_stat` adds `ev pwr` / `ev wake` callback counters. macOS Low Power Mode (System Settings → Battery)
 is not synchronized: macOS exposes it only to user space (`powerd` / `com.apple.system.lowpowermode`), with no
 kernel-visible property or IOKit message.
 
@@ -163,6 +165,7 @@ Thank you to everyone who tested, reported and fixed:
 - [@vikenzo196](https://github.com/vikenzo196): i9-13900H (6P + 8E) report with power numbers and the `ctrsmt=full` note (#1).
 - [@Unreal-3D](https://github.com/Unreal-3D): i7-12700F (8P + 4E) report (#2).
 - [@JasonBournehu](https://github.com/JasonBournehu): found and analysed the early-boot route race fixed in 0.5.1 (#5).
+- [@laeo](https://github.com/laeo): LP-E tier for Panther Lake, event-driven battery/AC switching and the Chinese docs (#7).
 
 ## License and credits
 
