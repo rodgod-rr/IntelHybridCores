@@ -1,6 +1,6 @@
 # IntelHybridCores
 
-**Real P-cores and E-cores on Intel macOS (Alder Lake / Raptor Lake)** · [Português](README.pt-BR.md) · [中文](README.zh-CN.md)
+**Real P-cores and E-cores on Intel macOS (Alder Lake / Raptor Lake / Panther Lake)** · [Português](README.pt-BR.md) · [中文](README.zh-CN.md)
 
 Intel macOS never ran on a hybrid Mac, so it treats every core of an Alder Lake or Raptor Lake chip as equal. The kernel
 already carries, unused, most of what Apple Silicon uses to tell cores apart; this [Lilu](https://github.com/acidanthera/Lilu)
@@ -88,10 +88,26 @@ sysctl debug.hc_selftest debug.hc_stat hw.nperflevels hw.physicalcpu
 
 ## Compatibility
 
-Checked on macOS **26.7.2 (25G332)** and **26.7.3 (25G342)** with an i5-13450HX (6P + 4E). Reports: i9-13900H
-([#1](https://github.com/rodgod-rr/IntelHybridCores/issues/1)), i7-12700F ([#2](https://github.com/rodgod-rr/IntelHybridCores/issues/2)).
-On another macOS version the offsets are read from instruction signatures; whatever cannot be resolved unambiguously
-stays off. Keep a rescue USB at hand.
+macOS 26 (Tahoe) only. Tested CPUs, with the version each one ran:
+
+| CPU | Cores | Machine | macOS | Version | Report |
+|---|---|---|---|---|---|
+| i5-13450HX | 6P + 4E | Dell G15 5530 | 26.7.2, 26.7.3 | 0.5.0 | developer's machine |
+| i9-13900H | 6P + 8E | laptop | 26.7.3 | 0.2.0 | [#1](https://github.com/rodgod-rr/IntelHybridCores/issues/1) |
+| i7-12700F | 8P + 4E | desktop | 26.7.3 | 0.2.0 | [#2](https://github.com/rodgod-rr/IntelHybridCores/issues/2) |
+| i5-13400TEF | 6P + 4E | desktop | 26.7.3 | 0.5.0 | [#5](https://github.com/rodgod-rr/IntelHybridCores/issues/5); early-boot panic, fixed in 0.5.1 |
+| i5-1335U | 2P + 8E | ThinkPad L13 Yoga Gen 4 | 26.7.3 | 0.5.1 | [#6](https://github.com/rodgod-rr/IntelHybridCores/issues/6) |
+| i5-12450H | 4P + 4E | Acer Aspire 5 A515-57 | 26.7.3 | 0.5.1 | [XeGfx #14](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/14) |
+| i5-1235U | 2P + 8E | ASUS Vivobook 15 X1504ZA | 26.7.4 | 0.5.1 | [XeGfx #10](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/10) |
+| i7-1265U | 2P + 8E | Dell Latitude 7430 | 26.7.3 | 0.5.1 | [XeGfx #9](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/9); in use, no self-test output posted |
+| Core Ultra X7 358H | 4P + 8E + 4LP-E | Honor MagicBook Pro 16 | 26.7.3 | #7, original | [#7](https://github.com/rodgod-rr/IntelHybridCores/pull/7); LP-E tier |
+
+An i5-12500H (4P + 8E) also runs on macOS 15.8.4 with an unofficial port ([XeGfx #13](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/13));
+this build does not load there.
+Reports for other CPUs are welcome: please include `debug.hc_selftest` and `debug.hc_stat`.
+
+The kernel offsets are the ones of 26.7.2 (25G332) and 26.7.3 (25G342). On another macOS 26 version they
+are read from instruction signatures; whatever cannot be resolved unambiguously stays off. Keep a rescue USB at hand.
 
 ## Panther Lake / LP-E cores
 

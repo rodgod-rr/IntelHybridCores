@@ -1,6 +1,6 @@
 # IntelHybridCores
 
-**在 Intel macOS 上实现真实的 P 核与 E 核（Alder Lake / Raptor Lake）** · [English](README.md) · [Português](README.pt-BR.md)
+**在 Intel macOS 上实现真实的 P 核与 E 核（Alder Lake / Raptor Lake / Panther Lake）** · [English](README.md) · [Português](README.pt-BR.md)
 
 Intel 版 macOS 从未运行在混合架构 Mac 上，因此它把 Alder Lake 或 Raptor Lake 的每个核心都当成相同类型。内核
 其实已经保留了 Apple Silicon 用来区分核心的大部分机制，只是从未使用；这个
@@ -90,10 +90,24 @@ sysctl debug.hc_selftest debug.hc_stat hw.nperflevels hw.physicalcpu
 
 ## 兼容性
 
-已在 macOS **26.7.2 (25G332)** 和 **26.7.3 (25G342)** 上以 i5-13450HX（6P + 4E）验证。其他报告：i9-13900H
-（[#1](https://github.com/rodgod-rr/IntelHybridCores/issues/1)）、i7-12700F
-（[#2](https://github.com/rodgod-rr/IntelHybridCores/issues/2)）。
-在其他 macOS 版本上偏移从指令签名解析；无法唯一确定的部分保持关闭。请准备救援 U 盘。
+仅支持 macOS 26（Tahoe）。已测试的 CPU 及各自运行的版本：
+
+| CPU | 核心 | 机器 | macOS | 版本 | 报告 |
+|---|---|---|---|---|---|
+| i5-13450HX | 6P + 4E | Dell G15 5530 | 26.7.2, 26.7.3 | 0.5.0 | 开发者的机器 |
+| i9-13900H | 6P + 8E | 笔记本 | 26.7.3 | 0.2.0 | [#1](https://github.com/rodgod-rr/IntelHybridCores/issues/1) |
+| i7-12700F | 8P + 4E | 台式机 | 26.7.3 | 0.2.0 | [#2](https://github.com/rodgod-rr/IntelHybridCores/issues/2) |
+| i5-13400TEF | 6P + 4E | 台式机 | 26.7.3 | 0.5.0 | [#5](https://github.com/rodgod-rr/IntelHybridCores/issues/5)；早期启动 panic，0.5.1 已修复 |
+| i5-1335U | 2P + 8E | ThinkPad L13 Yoga Gen 4 | 26.7.3 | 0.5.1 | [#6](https://github.com/rodgod-rr/IntelHybridCores/issues/6) |
+| i5-12450H | 4P + 4E | Acer Aspire 5 A515-57 | 26.7.3 | 0.5.1 | [XeGfx #14](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/14) |
+| i5-1235U | 2P + 8E | ASUS Vivobook 15 X1504ZA | 26.7.4 | 0.5.1 | [XeGfx #10](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/10) |
+| i7-1265U | 2P + 8E | Dell Latitude 7430 | 26.7.3 | 0.5.1 | [XeGfx #9](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/9)；使用中，未提供自检输出 |
+| Core Ultra X7 358H | 4P + 8E + 4LP-E | Honor MagicBook Pro 16 | 26.7.3 | #7 原始版本 | [#7](https://github.com/rodgod-rr/IntelHybridCores/pull/7)；LP-E 档位 |
+
+i5-12500H（4P + 8E）也通过非官方移植在 macOS 15.8.4 上运行（[XeGfx #13](https://github.com/rodgod-rr/XeGfx-intel-drivers/issues/13)）；本构建无法在该系统上加载。
+欢迎提供其他 CPU 的报告：请附上 `debug.hc_selftest` 和 `debug.hc_stat`。
+
+内核偏移来自 26.7.2 (25G332) 和 26.7.3 (25G342)。在其他 macOS 26 版本上偏移从指令签名解析；无法唯一确定的部分保持关闭。请准备救援 U 盘。
 
 ## Panther Lake / LP-E 核
 
