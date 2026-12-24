@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
 		double u = tot ? 100.0 * busy / tot : 0;
 		if ((lmask >> i) & 1) lu += u;
 		else if ((emask >> i) & 1) eu += u;
-		else if (pmask >> i) pu += u;
+		else if ((pmask >> i) & 1) pu += u;
 		char x[16]; snprintf(x, sizeof(x), "%s%.0f", i ? " " : "", u); strcat(det, x);
 	}
 	if (!lmask && !emask) {   // two-tier fallback: old hc_stat had no LPE mask, everything non-P is E
