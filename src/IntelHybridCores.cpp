@@ -157,6 +157,11 @@ template <typename T> static inline T fld(void *p, uint32_t off) { return *reint
 static inline bool isInMask(uint64_t m, uint32_t id) { return id < 64 && ((m >> id) & 1); }
 static inline uint32_t cpuIdOf(void *proc) { return fld<uint32_t>(proc, kCpuIdOff); }
 static inline uint64_t effMask() { return gEMask | gLpeMask; }
+// LP-E counted as E: two tiers, no pset steering, no perflevel2 (what 0.5.1 does with these cores)
+static void lpeAsE(const char *why) {
+	hcLog("LP-E 0x%llx counted as E (%s)", gLpeMask, why);
+	gEMask |= gLpeMask; gLpeMask = 0;
+}
 static void *psetOfMask(uint64_t mask) {
 	if (!mask || !gProcArray) return nullptr;
 	void *p = gProcArray[__builtin_ctzll(mask)];
@@ -546,7 +551,7 @@ SYSCTL_PROC(_debug, OID_AUTO, hc_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBO
 static int selftestSysctl SYSCTL_HANDLER_ARGS {   // consistency of what was installed, without touching the scheduler
 	char s[320];
 	int ok = gState == 1 && gPMask && effMask() && !(gPMask & gEMask) && !(gPMask & gLpeMask) && !(gEMask & gLpeMask) &&
-	         kMigOff == kPrefOff + 8 && kSchedPriOff && kProcPrimary;
+	         kMigOff == kPrefOff + 8 && kSchedPriOff && kProcPrimary && (!gLpeMask || gStrictOk);
 	for (uint64_t m = gPSecMask; m && ok; m &= m - 1) if (!((gPPrimMask >> gSib[__builtin_ctzll(m)]) & 1)) ok = 0;
 	if (gPPrimMask & gPSecMask) ok = 0;
 	snprintf(s, sizeof(s), "%s state %u choose %s pref 0x%x mig 0x%x pri 0x%x prim 0x%x | strict %s%s pset 0x%x mainrq 0x%x boundrq 0x%x rq 0x%x/0x%x mustidle 0x%x boundproc 0x%x",
@@ -1064,27 +1069,6 @@ static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
 	KernelPatcher::RouteRequest chReq(nullptr, chHook, gChOrg);
 	chReq.from = fn;
 	if (!patcher.routeMultiple(KernelPatcher::KernelID, &chReq, 1)) { gChOrg = 0; gState = 5; patcher.clearError(); hcLog("scheduler: route failed"); return; }
-	// with LP-E present, steer the starting pset by QoS class so threads do not stick to the pset of their last CPU
-	if (gLpeMask) {
-		auto stFn = patcher.solveSymbol(KernelPatcher::KernelID, "_choose_starting_pset"); patcher.clearError();
-		static const uint8_t stPro[] {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56};
-		bool stOk = stFn && hasBytes(stFn, sizeof(stPro), stPro, sizeof(stPro));
-		if (stOk) {
-			const auto *p = reinterpret_cast<const uint8_t *>(stFn);
-			stOk = false;
-			for (size_t i = 0; i + 12 <= 0x40; i++)
-				if (p[i] == 0x48 && p[i + 1] == 0x8b && p[i + 2] == 0x86 && p[i + 7] == 0x48 && p[i + 8] == 0x85 && p[i + 9] == 0xc0) {
-					const uint32_t v = readDisp(p + i + 3, 4);
-					if (v >= 0x100 && v < 0x1000 && !(v & 7)) { kThAffinityOff = v; stOk = true; break; }
-				}
-		}
-		if (stOk) {
-			KernelPatcher::RouteRequest stReq(nullptr, stHook, gStOrg);
-			stReq.from = stFn;
-			if (!patcher.routeMultiple(KernelPatcher::KernelID, &stReq, 1)) { gStOrg = 0; patcher.clearError(); hcLog("scheduler: starting_pset route failed"); }
-			else hcLog("scheduler: starting_pset hooked, affinity off 0x%x", kThAffinityOff);
-		} else hcLog("scheduler: choose_starting_pset signature differs, pset steering off");
-	}
 	// strict mode: choose_thread (+0x30) and thread_avoid_processor (+0xf0) of the dualq table; choose_processor (+0x58)
 	// pointing at choose_processor_smt confirms the table layout. Both are static and called directly (devirtualized),
 	// so the function bodies are routed.
@@ -1114,6 +1098,29 @@ static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
 		}
 	} else patcher.clearError();
 	if (!gStrictOk) hcLog("scheduler: strict mode unavailable (table/signature/route)");
+	// the LP-E tier reads processor.pset in the hooks; that offset is only verified together with the strict part
+	if (gLpeMask && !gStrictOk) lpeAsE("processor.pset offset not verified");
+	// with LP-E present, steer the starting pset by QoS class so threads do not stick to the pset of their last CPU
+	if (gLpeMask) {
+		auto stFn = patcher.solveSymbol(KernelPatcher::KernelID, "_choose_starting_pset"); patcher.clearError();
+		static const uint8_t stPro[] {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56};
+		bool stOk = stFn && hasBytes(stFn, sizeof(stPro), stPro, sizeof(stPro));
+		if (stOk) {
+			const auto *p = reinterpret_cast<const uint8_t *>(stFn);
+			stOk = false;
+			for (size_t i = 0; i + 12 <= 0x40; i++)
+				if (p[i] == 0x48 && p[i + 1] == 0x8b && p[i + 2] == 0x86 && p[i + 7] == 0x48 && p[i + 8] == 0x85 && p[i + 9] == 0xc0) {
+					const uint32_t v = readDisp(p + i + 3, 4);
+					if (v >= 0x100 && v < 0x1000 && !(v & 7)) { kThAffinityOff = v; stOk = true; break; }
+				}
+		}
+		if (stOk) {
+			KernelPatcher::RouteRequest stReq(nullptr, stHook, gStOrg);
+			stReq.from = stFn;
+			if (!patcher.routeMultiple(KernelPatcher::KernelID, &stReq, 1)) { gStOrg = 0; patcher.clearError(); hcLog("scheduler: starting_pset route failed"); }
+			else hcLog("scheduler: starting_pset hooked, affinity off 0x%x", kThAffinityOff);
+		} else hcLog("scheduler: choose_starting_pset signature differs, pset steering off");
+	}
 	int m = 2;
 	if (PE_parse_boot_argn("hcmode", &m, sizeof(m))) m = fixMode(m);
 	if (checkKernelArgument("-hctput")) gTput = 1;
@@ -1156,8 +1163,9 @@ static void hcInstall(KernelPatcher &patcher) {
 			else gLpeMask |= 1ULL << i;
 		}
 	}
+	if (gLpeMask && !gEMask) lpeAsE("no E cores");   // e.g. 4P + 4LP-E: there is no middle tier to keep apart
 	if (!gPMask || !effMask()) { gState = 4; hcLog("CPU types: P 0x%llx E 0x%llx LPE 0x%llx, need P and E", gPMask, gEMask, gLpeMask); return; }
-	hcLog("CPUs: P 0x%llx E 0x%llx LPE 0x%llx%s", gPMask, gEMask, gLpeMask, gLpeMask ? "" : " (no LP-E online: two tiers)");
+	hcLog("CPUs: P 0x%llx E 0x%llx LPE 0x%llx%s", gPMask, gEMask, gLpeMask, gLpeMask ? "" : " (two tiers)");
 	schedInstall(patcher, fn);
 	perfInstall(patcher);
 	labelInstall();
