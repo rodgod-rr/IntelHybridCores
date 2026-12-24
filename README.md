@@ -92,7 +92,7 @@ macOS 26 (Tahoe) only. Tested CPUs, with the version each one ran:
 
 | CPU | Cores | Machine | macOS | Version | Report |
 |---|---|---|---|---|---|
-| i5-13450HX | 6P + 4E | Dell G15 5530 | 26.7.2, 26.7.3 | 0.5.0 | developer's machine |
+| i5-13450HX | 6P + 4E | Dell G15 5530 | 26.7.2, 26.7.3 | 0.5.2 | developer's machine |
 | i9-13900H | 6P + 8E | laptop | 26.7.3 | 0.2.0 | [#1](https://github.com/rodgod-rr/IntelHybridCores/issues/1) |
 | i7-12700F | 8P + 4E | desktop | 26.7.3 | 0.2.0 | [#2](https://github.com/rodgod-rr/IntelHybridCores/issues/2) |
 | i5-13400TEF | 6P + 4E | desktop | 26.7.3 | 0.5.0 | [#5](https://github.com/rodgod-rr/IntelHybridCores/issues/5); early-boot panic, fixed in 0.5.1 |

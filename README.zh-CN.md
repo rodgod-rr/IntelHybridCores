@@ -94,7 +94,7 @@ sysctl debug.hc_selftest debug.hc_stat hw.nperflevels hw.physicalcpu
 
 | CPU | 核心 | 机器 | macOS | 版本 | 报告 |
 |---|---|---|---|---|---|
-| i5-13450HX | 6P + 4E | Dell G15 5530 | 26.7.2, 26.7.3 | 0.5.0 | 开发者的机器 |
+| i5-13450HX | 6P + 4E | Dell G15 5530 | 26.7.2, 26.7.3 | 0.5.2 | 开发者的机器 |
 | i9-13900H | 6P + 8E | 笔记本 | 26.7.3 | 0.2.0 | [#1](https://github.com/rodgod-rr/IntelHybridCores/issues/1) |
 | i7-12700F | 8P + 4E | 台式机 | 26.7.3 | 0.2.0 | [#2](https://github.com/rodgod-rr/IntelHybridCores/issues/2) |
 | i5-13400TEF | 6P + 4E | 台式机 | 26.7.3 | 0.5.0 | [#5](https://github.com/rodgod-rr/IntelHybridCores/issues/5)；早期启动 panic，0.5.1 已修复 |
