@@ -65,6 +65,9 @@ Real-time threads (audio, video) are never touched. A background thread promoted
 | `hcpl1=B,A` | `debug.hc_pl1` | off | Package PL1 in watts on battery/AC (`0` = BIOS, `msr` = copy MSR 0x610) |
 | `-hclpe` | | off | Keep LP-E cores (Panther Lake) as a third tier |
 | `-hctput` | `debug.hc_tput` | off | Throughput: E-cores before P-core HT siblings |
+| `-hchwp` | `debug.hc_hwp` | off | P-core `max=hi` + bit 62, `desired=0` + bit 61 (private trampoline; see docs/DETAILS.md) |
+| `hchwpepp=N` | — | off | optional EPP override with `-hchwp` (0 = max turbo, idle-power cost) |
+| `hchwpoff=N` | — | off | explicit function-entry offset override from `_xcpm_enable_pstate_ctrs` for testing a new kernel |
 | `-hcsmtoff` | `debug.hc_smt` | on | HyperThreading awareness |
 | `hcperf=N` | `debug.hc_perf` | 2 | Which core totals are fixed |
 | `-hcresolve` / `-hcnoresolve` | | auto | Force kernel offsets from signatures / from the table only |

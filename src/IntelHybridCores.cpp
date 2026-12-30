@@ -58,6 +58,12 @@
 //  hcpl1=bat,ac (e.g. hcpl1=55,157 or hcpl1=0,msr): package PL1 in MCHBAR by power source, also on non-hybrid Intel
 //  CPUs; off by default. sysctl debug.hc_pl1 (root), debug.hc_pl1_info. See "package PL1" below.
 //
+//  -hchwp (off by default; sysctl debug.hc_hwp): correct P-core IA32_HWP_REQUEST (0x774) max field to
+//  HWP_CAPABILITIES.hi with valid bit 62, desired=0 with bit 61, so XCPM's 100 MHz-unit request (and
+//  IA32_HWP_REQUEST_PKG) no longer caps hybrid P-cores at 3.59 GHz. Optional hchwpepp=N sets EPP (+bit 60;
+//  0 reaches ~4.4 GHz but costs idle power). Resolves the XCPM wrmsr site by a unique
+//  (prologue, mov ecx,0x774; wrmsr) pair, builds a private trampoline in this kext's __TEXT (no Lilu
+//  tempExecutableMemory use), direct-jmps the entry, and fails closed on unknown kernels.
 //  hcboost=N (mode 4, off by default; sysctl debug.hc_boost): starvation guard. If strict mode refuses or moves background
 //  threads more than N times in a 100 ms window, it stops being strict until the window ends (a background thread holding
 //  a lock that foreground waits on gets a P-core). debug.hc_stat "boost" counts the relaxed decisions.
@@ -70,6 +76,7 @@
 //  P-cores) the scheduler part disables itself.
 #include <Headers/plugin_start.hpp>
 #include <Headers/kern_api.hpp>
+#include <Headers/kern_mach.hpp>
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IONotifier.h>
@@ -673,6 +680,7 @@ static int gPl1Src = -1;                       // -1 unknown, 0 battery, 1 AC, 2
 static uint32_t gPl1St[4] {};                  // writes, rewrites, rounds, mapping failures
 static thread_call_t gPl1Tc = nullptr;
 static inline uint64_t rdmsr64(uint32_t m) { uint32_t lo, hi; __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m)); return (uint64_t(hi) << 32) | lo; }
+static inline void wrmsr64(uint32_t m, uint64_t v) { __asm__ volatile("wrmsr" : : "c"(m), "a"((uint32_t)v), "d"((uint32_t)(v >> 32))); }
 static inline uint32_t pwW(uint32_t raw) { return (raw & 0x7FFF) >> gPl1Unit; }   // power field -> whole watts
 static volatile uint32_t *mchMap() {
 	if (gMch) return gMch;
@@ -1154,6 +1162,104 @@ static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
 	hcLog("scheduler: hooked, mode %d%s%s%s", gMode, gStrictOk ? ", strict available" : "", gSmtAware ? ", SMT aware" : "", gStOrg ? ", pset steering" : "");
 }
 
+// ---- optional P-core HWP_REQUEST max correction (-hchwp, off by default)
+// Uses a private trampoline in IHC __TEXT and a direct 5-byte jmp, consuming no
+// entries from Lilu's shared tempExecutableMemory arena (which is nearly full on
+// this config and broke later AppleHDA/SimpleHDA routes when shared).
+static bool gHwpOn = false, gHwpRoute = false;
+static int gHwpEpp = -1;   // -1 = leave EPP to XCPM
+static mach_vm_address_t gHwpOrg = 0;
+static uint8_t hwpTramp[32] __attribute__((section("__TEXT,__text"), aligned(16)));
+
+static inline uint64_t hwpRdmsr64(uint32_t m) {
+	uint32_t lo, hi;
+	__asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m) : "memory");
+	return (uint64_t(hi) << 32) | lo;
+}
+static inline void hwpWrmsr64(uint32_t m, uint64_t v) {
+	__asm__ volatile("wrmsr" : : "c"(m), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)) : "memory", "cc");
+}
+static inline uint64_t hwpApply(uint64_t req, uint64_t hi, int epp) {
+	req = (req & ~(0xFFULL << 8)) | ((hi & 0xFF) << 8) | (1ULL << 62);   // max=hi, maximum valid
+	req = (req & ~(0xFFULL << 16)) | (1ULL << 61);                         // desired=0 (auto), valid
+	if (epp >= 0) req = (req & ~(0xFFULL << 24)) | ((uint64_t)epp << 24) | (1ULL << 60); // EPP valid
+	return req;
+}
+
+static int hwpSetMultHook(int cpu) {
+	int r = FunctionCast(hwpSetMultHook, gHwpOrg)(cpu);
+	if (gHwpOn && gHwpRoute && (hwpRdmsr64(0x770) & 1)) {
+		uint64_t cap = hwpRdmsr64(0x771), hi = cap & 0xFF;
+		if (hi > 40) {   // P-cores only (P hi=59, E hi=34 on RPL-U)
+			uint64_t req = hwpApply(hwpRdmsr64(0x774), hi, gHwpEpp);
+			hwpWrmsr64(0x774, req);
+		}
+	}
+	return r;
+}
+
+static int hwpSysctl SYSCTL_HANDLER_ARGS {
+	int v = gHwpOn ? 1 : 0;
+	const int e = sysctl_handle_int(oidp, &v, 0, req);
+	if (!e && req->newptr) { gHwpOn = v && gHwpRoute ? true : false; hcLog("hwp %s", gHwpOn ? "on" : "off"); }
+	return e;
+}
+SYSCTL_PROC(_debug, OID_AUTO, hc_hwp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, hwpSysctl, "I", "");
+
+static void hwpInstall(KernelPatcher &patcher) {
+	sysctl_register_oid(&sysctl__debug_hc_hwp);
+	if (!checkKernelArgument("-hchwp")) return;
+	int eppVal = -1;
+	if (PE_parse_boot_argn("hchwpepp", &eppVal, sizeof(eppVal)) && eppVal >= 0 && eppVal <= 255) gHwpEpp = eppVal;
+	auto base = patcher.solveSymbol(KernelPatcher::KernelID, "_xcpm_enable_pstate_ctrs"); patcher.clearError();
+	if (!base) { hcLog("hwp: XCPM symbol not found, off"); return; }
+	const uint8_t *p = reinterpret_cast<const uint8_t *>(base);
+	static const uint8_t wrm[] {0xb9, 0x74, 0x07, 0x00, 0x00, 0x0f, 0x30};
+	static const uint8_t pro8[] {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x89, 0xfb};
+	static constexpr ptrdiff_t kLo = -0x10000, kHi = 0x10000;
+	mach_vm_address_t fn = 0;
+	unsigned off = 0;
+	const bool hasOff = PE_parse_boot_argn("hchwpoff", &off, sizeof(off)) && off < 0x6000;
+	int wrmHits = 0, pairs = 0;
+	for (ptrdiff_t i = kLo; i + (ptrdiff_t)sizeof(wrm) <= kHi; i++) {
+		bool ok = true;
+		for (size_t j = 0; j < sizeof(wrm); j++) if (p[i + j] != wrm[j]) { ok = false; break; }
+		if (!ok) continue;
+		wrmHits++;
+		for (ptrdiff_t k = i - 0x1000; k <= i - (ptrdiff_t)sizeof(pro8) && k >= kLo; k++) {
+			bool pok = true;
+			for (size_t j = 0; j < sizeof(pro8); j++) if (p[k + j] != pro8[j]) { pok = false; break; }
+			if (pok) { pairs++; fn = base + k; hcLog("hwp: pair WRMSR %+ld prologue %+ld", (long)i, (long)k); break; }
+		}
+	}
+	if (hasOff) {
+		bool pok = true;
+		for (size_t j = 0; j < sizeof(pro8); j++) if (p[off + j] != pro8[j]) { pok = false; break; }
+		if (pok) { fn = base + off; hcLog("hwp: explicit offset +0x%x (wrm hits=%d pairs=%d)", off, wrmHits, pairs); }
+		else { hcLog("hwp: invalid hchwpoff=%u (no prologue), off", off); return; }
+	} else {
+		if (pairs != 1) { hcLog("hwp: WRMSR hits=%d valid pairs=%d (expected 1), off", wrmHits, pairs); return; }
+		hcLog("hwp: signature resolved, function %+ld", (long)(fn - base));
+	}
+	if (!fn) return;
+	// Build private trampoline: verified 8-byte prologue + jmp fn+8
+	int32_t back = (int32_t)((intptr_t)(fn + 8) - (intptr_t)(hwpTramp + 8 + 5));
+	int32_t fwd  = (int32_t)((intptr_t)hwpSetMultHook - (intptr_t)(fn + 5));
+	if ((int64_t)((intptr_t)(fn + 8) - (intptr_t)(hwpTramp + 13)) != (int64_t)back ||
+	    (int64_t)((intptr_t)hwpSetMultHook - (intptr_t)(fn + 5)) != (int64_t)fwd) {
+		hcLog("hwp: jmp out of 32-bit range, off"); return;
+	}
+	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS) { hcLog("hwp: unlock write failed"); return; }
+	memcpy(hwpTramp, p + (fn - base), sizeof(pro8));
+	hwpTramp[8] = 0xE9; memcpy(hwpTramp + 9, &back, 4);
+	MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+	gHwpOrg = reinterpret_cast<mach_vm_address_t>(hwpTramp);
+	uint8_t jmp[5] = {0xE9, 0, 0, 0, 0}; memcpy(jmp + 1, &fwd, 4);
+	if (patcher.routeBlock(fn, jmp, 5, false, true) != 0) { patcher.clearError(); hcLog("hwp: routeBlock failed"); return; }
+	gHwpRoute = true; gHwpOn = true;
+	hcLog("hwp: on (private trampoline, max=hi+bit62,des=0+bit61%s)", gHwpEpp >= 0 ? ", EPP override" : "");
+}
+
 static void hcInstall(KernelPatcher &patcher) {
 	sysctl_register_oid(&sysctl__debug_hc_mode); sysctl_register_oid(&sysctl__debug_hc_stat); sysctl_register_oid(&sysctl__debug_hc_log);
 	sysctl_register_oid(&sysctl__debug_hc_selftest); sysctl_register_oid(&sysctl__debug_hc_boost);
@@ -1187,6 +1293,7 @@ static void hcInstall(KernelPatcher &patcher) {
 	if (!gPMask || !effMask()) { gState = 4; hcLog("CPU types: P 0x%llx E 0x%llx LPE 0x%llx, need P and E", gPMask, gEMask, gLpeMask); return; }
 	hcLog("CPUs: P 0x%llx E 0x%llx LPE 0x%llx%s", gPMask, gEMask, gLpeMask, gLpeMask ? "" : " (two tiers)");
 	schedInstall(patcher, fn);
+	hwpInstall(patcher);
 	perfInstall(patcher);
 	labelInstall();
 	// power auto-mode: boot-arg hcpower=bat,ac (e.g. hcpower=4,2) enables auto-switching by power source
